@@ -355,6 +355,7 @@ class FortressStatusViewModel(private val context: Context) : ViewModel() {
 
     private fun blockApp(packageName: String, category: AppCategory): Boolean {
         if (!deviceOwnerService.isDeviceOwner()) return false
+        if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) return false
         return try {
             if (category == AppCategory.NUCLEAR) devicePolicyManager.setApplicationHidden(adminComponent, packageName, true)
             else devicePolicyManager.setPackagesSuspended(adminComponent, arrayOf(packageName), true)

@@ -1,0 +1,343 @@
+diff --git a/app/src/main/java/com/example/takwafortress/services/filtering/AppSuspensionService.kt b/app/src/main/java/com/example/takwafortress/services/filtering/AppSuspensionService.kt
+index 93582b9..1a4de1b 100644
+--- a/app/src/main/java/com/example/takwafortress/services/filtering/AppSuspensionService.kt
++++ b/app/src/main/java/com/example/takwafortress/services/filtering/AppSuspensionService.kt
+@@ -83,6 +83,10 @@ class AppSuspensionService(private val context: Context) {
+             val failed = mutableListOf<String>()
+ 
+             packageNames.forEach { packageName ->
++                if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) {
++                    failed.add(packageName)   // never suspend boot-critical packages
++                    return@forEach
++                }
+                 try {
+                     val packagesArray = arrayOf(packageName)
+                     val result = devicePolicyManager.setPackagesSuspended(
+diff --git a/app/src/main/java/com/example/takwafortress/services/security/SystemSafetyGuard.kt b/app/src/main/java/com/example/takwafortress/services/security/SystemSafetyGuard.kt
+index 5824530..7209890 100644
+--- a/app/src/main/java/com/example/takwafortress/services/security/SystemSafetyGuard.kt
++++ b/app/src/main/java/com/example/takwafortress/services/security/SystemSafetyGuard.kt
+@@ -60,6 +60,36 @@ object SystemSafetyGuard {
+         "org.codeaurora."
+     )
+ 
++    /**
++     * Packages the phone cannot boot or run without. These are NEVER hidden, suspended or
++     * uninstalled by this app, even if a block list or the user names them.
++     * (Uninstalling com.google.android.ext.services is what bricked a phone at boot.)
++     */
++    private val BOOT_CRITICAL = listOf(
++        "android",
++        "com.android.systemui", "com.android.settings", "com.android.providers.",
++        "com.android.phone", "com.android.server.", "com.android.inputmethod",
++        "com.android.launcher", "com.android.packageinstaller", "com.android.permissioncontroller",
++        "com.android.shell", "com.android.bluetooth", "com.android.nfc",
++        "com.android.managedprovisioning", "com.android.certinstaller", "com.android.keychain",
++        "com.android.webview", "com.android.networkstack", "com.android.cellbroadcast",
++        "com.android.emergency", "com.android.se", "com.android.vending",
++        "com.google.android.gms", "com.google.android.gsf", "com.google.android.ext.",
++        "com.google.android.packageinstaller", "com.google.android.permissioncontroller",
++        "com.google.android.webview", "com.google.android.trichromelibrary",
++        "com.google.android.networkstack", "com.google.android.captiveportallogin",
++        "com.google.android.setupwizard", "com.google.android.modulemetadata",
++        "com.google.android.documentsui", "com.google.mainline",
++        "com.mediatek", "com.qualcomm", "com.qti", "org.codeaurora"
++    )
++
++    /** True for packages that must never be touched (hide / suspend / uninstall). */
++    fun isBootCritical(pkg: String): Boolean =
++        BOOT_CRITICAL.any { pkg == it || pkg.startsWith(if (it.endsWith(".")) it else "$it.") || (it.endsWith(".") && pkg == it.dropLast(1)) }
++
++    /** True when [pkg] is a system (or updated-system) app. */
++    fun isSystemApp(context: Context, pkg: String): Boolean = isSystemPackage(context, pkg)
++
+     // ── Protection check ──────────────────────────────────────────────────────
+ 
+     /** True when [pkg] must NOT be hidden or suspended by the fortress. */
+@@ -68,6 +98,7 @@ object SystemSafetyGuard {
+ 
+     private fun isProtectedInternal(context: Context, pkg: String, critical: () -> Set<String>): Boolean {
+         if (pkg == context.packageName) return true
++        if (isBootCritical(pkg)) return true          // hard list wins over everything below
+         if (isExplicitlyHidable(pkg)) return false
+         if (NEVER_HIDE_PREFIXES.any { pkg == it || pkg.startsWith(if (it.endsWith(".")) it else "$it.") }) return true
+         if (isSystemPackage(context, pkg)) return true
+diff --git a/app/src/main/java/com/example/takwafortress/services/security/WirelessAdbService.kt b/app/src/main/java/com/example/takwafortress/services/security/WirelessAdbService.kt
+index fbfe934..a0054e2 100644
+--- a/app/src/main/java/com/example/takwafortress/services/security/WirelessAdbService.kt
++++ b/app/src/main/java/com/example/takwafortress/services/security/WirelessAdbService.kt
+@@ -2,6 +2,7 @@ package com.example.takwafortress.services.security
+ 
+ import android.accounts.AccountManager
+ import android.content.Context
++import android.content.pm.ApplicationInfo
+ import android.provider.Settings
+ import android.util.Log
+ import io.github.muntashirakon.adb.AbsAdbConnectionManager
+@@ -270,7 +271,13 @@ class WirelessAdbService(private val context: Context) {
+                 manager.autoConnect(context, 30_000L)
+                 Log.d(TAG, "✅ Connected via ADB (cleanup pass)")
+ 
+-                removeAllAccountsViaAdb(manager)
++                val leftover = removeAllAccountsViaAdb(manager)
++                blockingAccounts = leftover
++                if (leftover.isNotEmpty()) {
++                    // Don't even try dpm: it would fail. User must remove these in Settings > Accounts.
++                    try { manager.disconnect() } catch (_: Exception) {}
++                    return@withContext WirelessAdbResult.AccountsExist
++                }
+ 
+                 // ✅ Disconnect cleanly before reconnecting for dpm
+                 try {
+@@ -338,107 +345,94 @@ class WirelessAdbService(private val context: Context) {
+             }
+         }
+ 
+-    private suspend fun removeAllAccountsViaAdb(manager: TakwaAdbManager) {
++    /**
++     * Tries to clear accounts that would block `dpm set-device-owner`.
++     *
++     * SAFETY RULES (a previous version bricked a phone by uninstalling
++     * com.google.android.ext.services):
++     *  - the owner package of an account type is looked up EXACTLY through the
++     *    AccountManager authenticator list; there is no keyword / substring matching
++     *  - only NON-system apps may be uninstalled, and never boot-critical, default
++     *    launcher/keyboard/dialer/SMS, or this app
++     *  - system-owned accounts (Google, Samsung, Xiaomi...) are NEVER touched; the user
++     *    must remove them in Settings > Accounts
++     *  - no sqlite3 / direct database edits
++     *
++     * @return descriptions of accounts that are STILL on the phone ("name (type)").
++     */
++    private suspend fun removeAllAccountsViaAdb(manager: TakwaAdbManager): List<String> {
+         Log.d(TAG, "🧹 Querying accounts via ADB shell...")
+ 
+         try { manager.disconnect() } catch (_: Exception) {}
+         kotlinx.coroutines.delay(300)
+         manager.autoConnect(context, 30_000L)
+ 
+-        val dumpsysOutput = manager.openStream("shell:dumpsys account").use { stream: AdbStream ->
+-            stream.openInputStream().bufferedReader().readText()
+-        }
+-        // Parse accounts as "name|type" pairs
+         val accountRegex = Regex("""Account \{name=(.+?), type=(.+?)\}""")
+-        val accounts = accountRegex.findAll(dumpsysOutput)
+-            .map { it.groupValues[1].trim() to it.groupValues[2].trim() }
+-            .toList()
++        fun readAccounts(): List<Pair<String, String>> {
++            val out = manager.openStream("shell:dumpsys account").use { stream: AdbStream ->
++                stream.openInputStream().bufferedReader().readText()
++            }
++            return accountRegex.findAll(out)
++                .map { it.groupValues[1].trim() to it.groupValues[2].trim() }
++                .distinct()
++                .toList()
++        }
+ 
++        val accounts = readAccounts()
+         if (accounts.isEmpty()) {
+             Log.d(TAG, "✅ No accounts found — skipping cleanup")
+-            return
++            return emptyList()
+         }
+-
+         Log.d(TAG, "🧹 Found ${accounts.size} account(s): $accounts")
+ 
++        // Exact owner package per account type; each package is uninstalled at most once.
++        val toUninstall = linkedSetOf<String>()
+         for ((name, type) in accounts) {
+-            try {
+-                Log.d(TAG, "  🗑️ Removing account: name=$name type=$type")
+-
+-                // Find packages that own this account type
+-                val keyword = type.substringBefore(".").let {
+-                    if (type.contains("microsoft")) "microsoft"
+-                    else if (type.contains("instagram")) "instagram"
+-                    else type.substringAfterLast(".")
+-                }
+-                val packages = findAllInstalledPackagesByKeyword(keyword)
+-                Log.d(TAG, "    packages for type=$type: $packages")
+-
+-                for (packageName in packages) {
+-                    try { manager.disconnect() } catch (_: Exception) {}
+-                    kotlinx.coroutines.delay(300)
+-                    manager.autoConnect(context, 30_000L)
+-
+-                    val result = manager.openStream(
+-                        "shell:pm uninstall --user 0 $packageName"
+-                    ).use { stream: AdbStream ->
+-                        stream.openInputStream().bufferedReader().readText().trim()
+-                    }
+-                    Log.d(TAG, "    uninstall result for $packageName: $result")
+-                }
+-
+-                // If no packages found, fall back to sqlite3
+-                if (packages.isEmpty()) {
+-                    try { manager.disconnect() } catch (_: Exception) {}
+-                    kotlinx.coroutines.delay(300)
+-                    manager.autoConnect(context, 30_000L)
++            val owner = ownerPackageForAccountType(type)
++            when {
++                owner == null ->
++                    Log.w(TAG, "  ⏭ $type: no owner package found — leaving it (remove in Settings)")
++                !isSafeToUninstall(owner) ->
++                    Log.w(TAG, "  ⏭ $type owned by $owner (system/critical) — NOT touching it")
++                else -> toUninstall.add(owner)
++            }
++        }
+ 
+-                    val result = manager.openStream(
+-                        "shell:sqlite3 /data/system/users/0/accounts.db \"DELETE FROM accounts WHERE name='$name' AND type='$type';\""
+-                    ).use { stream: AdbStream ->
+-                        stream.openInputStream().bufferedReader().readText().trim()
+-                    }
+-                    Log.d(TAG, "    sqlite fallback result: $result")
+-                }
++        for (packageName in toUninstall) {
++            try {
++                try { manager.disconnect() } catch (_: Exception) {}
++                kotlinx.coroutines.delay(300)
++                manager.autoConnect(context, 30_000L)
+ 
++                // packageName already validated by isSafeToUninstall (strict name regex)
++                val result = manager.openStream("shell:pm uninstall --user 0 $packageName")
++                    .use { stream: AdbStream -> stream.openInputStream().bufferedReader().readText().trim() }
++                Log.d(TAG, "    uninstall result for $packageName: $result")
+             } catch (e: Exception) {
+-                Log.w(TAG, "  ⚠️ Remove account failed: ${e.message}")
++                Log.w(TAG, "  ⚠️ Uninstall of $packageName failed: ${e.message}")
+             }
+         }
+ 
+-        // Poll until accounts are gone
+-        Log.d(TAG, "⏳ Waiting for accounts to fully clear...")
+-        var attempts = 0
+-        val maxAttempts = 10
+-        while (attempts < maxAttempts) {
+-            attempts++
+-            kotlinx.coroutines.delay(1500)
+-
++        // Poll until accounts are gone (only worth waiting if we removed something)
++        var remaining = accounts
++        val maxAttempts = if (toUninstall.isEmpty()) 1 else 10
++        for (attempt in 1..maxAttempts) {
++            if (toUninstall.isNotEmpty()) kotlinx.coroutines.delay(1500)
+             try {
+                 try { manager.disconnect() } catch (_: Exception) {}
+                 kotlinx.coroutines.delay(300)
+                 manager.autoConnect(context, 30_000L)
+-
+-                val checkOutput = manager.openStream("shell:dumpsys account").use { stream: AdbStream ->
+-                    stream.openInputStream().bufferedReader().readText()
+-                }
+-
+-                val remaining = Regex("""Account \{name=.+?, type=(.+?)\}""")
+-                    .findAll(checkOutput).count()
+-
+-                Log.d(TAG, "  🔍 Account check attempt $attempts: $remaining account(s) remaining")
+-
+-                if (remaining == 0) {
+-                    Log.d(TAG, "✅ All accounts confirmed cleared!")
+-                    break
+-                }
+-
++                remaining = readAccounts()
++                Log.d(TAG, "  🔍 Account check attempt $attempt: ${remaining.size} account(s) remaining")
++                if (remaining.isEmpty()) break
+             } catch (e: Exception) {
+-                Log.w(TAG, "  Account check attempt $attempts failed: ${e.message}")
++                Log.w(TAG, "  Account check attempt $attempt failed: ${e.message}")
+             }
+         }
+ 
+-        Log.d(TAG, "✅ Account cleanup complete")
++        val left = remaining.map { (n, t) -> "$n ($t)" }
++        Log.d(TAG, if (left.isEmpty()) "✅ Account cleanup complete" else "⚠️ Accounts remain: $left")
++        return left
+     }
+ 
+     /**
+@@ -446,17 +440,32 @@ class WirelessAdbService(private val context: Context) {
+      * This is critical for suites like Microsoft Office where the account
+      * type "com.microsoft.office" may be owned by outlook, teams, word, etc.
+      */
+-    private fun findAllInstalledPackagesByKeyword(keyword: String): List<String> {
++    /** Exact package that registered the authenticator for [type] (no guessing). */
++    private fun ownerPackageForAccountType(type: String): String? = try {
++        AccountManager.get(context).authenticatorTypes.firstOrNull { it.type == type }?.packageName
++    } catch (e: Exception) {
++        Log.w(TAG, "ownerPackageForAccountType($type) failed: ${e.message}")
++        null
++    }
++
++    private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
++
++    /** True only for ordinary user-installed apps that are safe to remove. */
++    private fun isSafeToUninstall(pkg: String): Boolean {
++        if (!PACKAGE_NAME_REGEX.matches(pkg)) return false          // also blocks shell injection
++        if (pkg == context.packageName) return false
++        if (SystemSafetyGuard.isBootCritical(pkg)) return false
++        if (SystemSafetyGuard.isDefaultCriticalApp(context, pkg)) return false
+         return try {
+-            context.packageManager
+-                .getInstalledPackages(0)
+-                .map { it.packageName }
+-                .filter { it.contains(keyword, ignoreCase = true) }
+-        } catch (e: Exception) {
+-            Log.w(TAG, "findAllInstalledPackagesByKeyword($keyword) failed: ${e.message}")
+-            emptyList()
+-        }
++            val flags = context.packageManager.getApplicationInfo(pkg, 0).flags
++            flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
++        } catch (e: Exception) { false }                              // unknown → don't touch
+     }
++
++    /** Accounts that blocked the last activation attempt, e.g. "me@gmail.com (com.google)". */
++    @Volatile var blockingAccounts: List<String> = emptyList()
++        private set
++
+     fun getPairingInstructions(): String = """
+         🛡️ Wireless ADB Activation:
+         
+diff --git a/app/src/main/java/com/example/takwafortress/ui/activities/ManageBlockedAppsActivity.kt b/app/src/main/java/com/example/takwafortress/ui/activities/ManageBlockedAppsActivity.kt
+index a2ecc9c..4d6f601 100644
+--- a/app/src/main/java/com/example/takwafortress/ui/activities/ManageBlockedAppsActivity.kt
++++ b/app/src/main/java/com/example/takwafortress/ui/activities/ManageBlockedAppsActivity.kt
+@@ -443,6 +443,10 @@ class ManageBlockedAppsActivity : AppCompatActivity() {
+             Log.e(TAG, "Cannot block - not Device Owner")
+             return false
+         }
++        if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) {
++            Log.w(TAG, "Refusing to block boot-critical package: $packageName")
++            return false
++        }
+ 
+         return try {
+             val isNuclear = com.example.takwafortress.model.entities.BlockedApp.isNuclearApp(packageName)
+diff --git a/app/src/main/java/com/example/takwafortress/ui/fragments/Appsfragment.kt b/app/src/main/java/com/example/takwafortress/ui/fragments/Appsfragment.kt
+index e6d90dd..880bc16 100644
+--- a/app/src/main/java/com/example/takwafortress/ui/fragments/Appsfragment.kt
++++ b/app/src/main/java/com/example/takwafortress/ui/fragments/Appsfragment.kt
+@@ -461,6 +461,10 @@ class AppsFragment : Fragment() {
+     }
+ 
+     private fun blockAppNow(packageName: String) {
++        if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) {
++            Log.w(TAG, "Refusing to block boot-critical package: $packageName")
++            return
++        }
+         try {
+             val isNuclear = com.example.takwafortress.model.entities.BlockedApp.isNuclearApp(packageName)
+             if (isNuclear) devicePolicyManager.setPackagesSuspended(adminComponent, arrayOf(packageName), true)
+diff --git a/app/src/main/java/com/example/takwafortress/ui/viewmodels/FortressStatusViewModel.kt b/app/src/main/java/com/example/takwafortress/ui/viewmodels/FortressStatusViewModel.kt
+index eb3926a..b7d298c 100644
+--- a/app/src/main/java/com/example/takwafortress/ui/viewmodels/FortressStatusViewModel.kt
++++ b/app/src/main/java/com/example/takwafortress/ui/viewmodels/FortressStatusViewModel.kt
+@@ -355,6 +355,7 @@ class FortressStatusViewModel(private val context: Context) : ViewModel() {
+ 
+     private fun blockApp(packageName: String, category: AppCategory): Boolean {
+         if (!deviceOwnerService.isDeviceOwner()) return false
++        if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) return false
+         return try {
+             if (category == AppCategory.NUCLEAR) devicePolicyManager.setApplicationHidden(adminComponent, packageName, true)
+             else devicePolicyManager.setPackagesSuspended(adminComponent, arrayOf(packageName), true)

@@ -461,6 +461,10 @@ class AppsFragment : Fragment() {
     }
 
     private fun blockAppNow(packageName: String) {
+        if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) {
+            Log.w(TAG, "Refusing to block boot-critical package: $packageName")
+            return
+        }
         try {
             val isNuclear = com.example.takwafortress.model.entities.BlockedApp.isNuclearApp(packageName)
             if (isNuclear) devicePolicyManager.setPackagesSuspended(adminComponent, arrayOf(packageName), true)

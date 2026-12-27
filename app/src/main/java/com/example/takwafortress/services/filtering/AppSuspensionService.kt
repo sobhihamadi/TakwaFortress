@@ -83,6 +83,10 @@ class AppSuspensionService(private val context: Context) {
             val failed = mutableListOf<String>()
 
             packageNames.forEach { packageName ->
+                if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) {
+                    failed.add(packageName)   // never suspend boot-critical packages
+                    return@forEach
+                }
                 try {
                     val packagesArray = arrayOf(packageName)
                     val result = devicePolicyManager.setPackagesSuspended(

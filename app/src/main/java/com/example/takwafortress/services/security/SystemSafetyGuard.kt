@@ -60,6 +60,36 @@ object SystemSafetyGuard {
         "org.codeaurora."
     )
 
+    /**
+     * Packages the phone cannot boot or run without. These are NEVER hidden, suspended or
+     * uninstalled by this app, even if a block list or the user names them.
+     * (Uninstalling com.google.android.ext.services is what bricked a phone at boot.)
+     */
+    private val BOOT_CRITICAL = listOf(
+        "android",
+        "com.android.systemui", "com.android.settings", "com.android.providers.",
+        "com.android.phone", "com.android.server.", "com.android.inputmethod",
+        "com.android.launcher", "com.android.packageinstaller", "com.android.permissioncontroller",
+        "com.android.shell", "com.android.bluetooth", "com.android.nfc",
+        "com.android.managedprovisioning", "com.android.certinstaller", "com.android.keychain",
+        "com.android.webview", "com.android.networkstack", "com.android.cellbroadcast",
+        "com.android.emergency", "com.android.se", "com.android.vending",
+        "com.google.android.gms", "com.google.android.gsf", "com.google.android.ext.",
+        "com.google.android.packageinstaller", "com.google.android.permissioncontroller",
+        "com.google.android.webview", "com.google.android.trichromelibrary",
+        "com.google.android.networkstack", "com.google.android.captiveportallogin",
+        "com.google.android.setupwizard", "com.google.android.modulemetadata",
+        "com.google.android.documentsui", "com.google.mainline",
+        "com.mediatek", "com.qualcomm", "com.qti", "org.codeaurora"
+    )
+
+    /** True for packages that must never be touched (hide / suspend / uninstall). */
+    fun isBootCritical(pkg: String): Boolean =
+        BOOT_CRITICAL.any { pkg == it || pkg.startsWith(if (it.endsWith(".")) it else "$it.") || (it.endsWith(".") && pkg == it.dropLast(1)) }
+
+    /** True when [pkg] is a system (or updated-system) app. */
+    fun isSystemApp(context: Context, pkg: String): Boolean = isSystemPackage(context, pkg)
+
     // ── Protection check ──────────────────────────────────────────────────────
 
     /** True when [pkg] must NOT be hidden or suspended by the fortress. */
@@ -68,6 +98,7 @@ object SystemSafetyGuard {
 
     private fun isProtectedInternal(context: Context, pkg: String, critical: () -> Set<String>): Boolean {
         if (pkg == context.packageName) return true
+        if (isBootCritical(pkg)) return true          // hard list wins over everything below
         if (isExplicitlyHidable(pkg)) return false
         if (NEVER_HIDE_PREFIXES.any { pkg == it || pkg.startsWith(if (it.endsWith(".")) it else "$it.") }) return true
         if (isSystemPackage(context, pkg)) return true

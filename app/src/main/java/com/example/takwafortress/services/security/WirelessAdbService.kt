@@ -2,6 +2,7 @@ package com.example.takwafortress.services.security
 
 import android.accounts.AccountManager
 import android.content.Context
+import android.content.pm.ApplicationInfo
 import android.provider.Settings
 import android.util.Log
 import io.github.muntashirakon.adb.AbsAdbConnectionManager
@@ -270,7 +271,13 @@ class WirelessAdbService(private val context: Context) {
                 manager.autoConnect(context, 30_000L)
                 Log.d(TAG, "✅ Connected via ADB (cleanup pass)")
 
-                removeAllAccountsViaAdb(manager)
+                val leftover = removeAllAccountsViaAdb(manager)
+                blockingAccounts = leftover
+                if (leftover.isNotEmpty()) {
+                    // Don't even try dpm: it would fail. User must remove these in Settings > Accounts.
+                    try { manager.disconnect() } catch (_: Exception) {}
+                    return@withContext WirelessAdbResult.AccountsExist
+                }
 
                 // ✅ Disconnect cleanly before reconnecting for dpm
                 try {
@@ -338,107 +345,94 @@ class WirelessAdbService(private val context: Context) {
             }
         }
 
-    private suspend fun removeAllAccountsViaAdb(manager: TakwaAdbManager) {
+    /**
+     * Tries to clear accounts that would block `dpm set-device-owner`.
+     *
+     * SAFETY RULES (a previous version bricked a phone by uninstalling
+     * com.google.android.ext.services):
+     *  - the owner package of an account type is looked up EXACTLY through the
+     *    AccountManager authenticator list; there is no keyword / substring matching
+     *  - only NON-system apps may be uninstalled, and never boot-critical, default
+     *    launcher/keyboard/dialer/SMS, or this app
+     *  - system-owned accounts (Google, Samsung, Xiaomi...) are NEVER touched; the user
+     *    must remove them in Settings > Accounts
+     *  - no sqlite3 / direct database edits
+     *
+     * @return descriptions of accounts that are STILL on the phone ("name (type)").
+     */
+    private suspend fun removeAllAccountsViaAdb(manager: TakwaAdbManager): List<String> {
         Log.d(TAG, "🧹 Querying accounts via ADB shell...")
 
         try { manager.disconnect() } catch (_: Exception) {}
         kotlinx.coroutines.delay(300)
         manager.autoConnect(context, 30_000L)
 
-        val dumpsysOutput = manager.openStream("shell:dumpsys account").use { stream: AdbStream ->
-            stream.openInputStream().bufferedReader().readText()
-        }
-        // Parse accounts as "name|type" pairs
         val accountRegex = Regex("""Account \{name=(.+?), type=(.+?)\}""")
-        val accounts = accountRegex.findAll(dumpsysOutput)
-            .map { it.groupValues[1].trim() to it.groupValues[2].trim() }
-            .toList()
+        fun readAccounts(): List<Pair<String, String>> {
+            val out = manager.openStream("shell:dumpsys account").use { stream: AdbStream ->
+                stream.openInputStream().bufferedReader().readText()
+            }
+            return accountRegex.findAll(out)
+                .map { it.groupValues[1].trim() to it.groupValues[2].trim() }
+                .distinct()
+                .toList()
+        }
 
+        val accounts = readAccounts()
         if (accounts.isEmpty()) {
             Log.d(TAG, "✅ No accounts found — skipping cleanup")
-            return
+            return emptyList()
         }
-
         Log.d(TAG, "🧹 Found ${accounts.size} account(s): $accounts")
 
+        // Exact owner package per account type; each package is uninstalled at most once.
+        val toUninstall = linkedSetOf<String>()
         for ((name, type) in accounts) {
-            try {
-                Log.d(TAG, "  🗑️ Removing account: name=$name type=$type")
-
-                // Find packages that own this account type
-                val keyword = type.substringBefore(".").let {
-                    if (type.contains("microsoft")) "microsoft"
-                    else if (type.contains("instagram")) "instagram"
-                    else type.substringAfterLast(".")
-                }
-                val packages = findAllInstalledPackagesByKeyword(keyword)
-                Log.d(TAG, "    packages for type=$type: $packages")
-
-                for (packageName in packages) {
-                    try { manager.disconnect() } catch (_: Exception) {}
-                    kotlinx.coroutines.delay(300)
-                    manager.autoConnect(context, 30_000L)
-
-                    val result = manager.openStream(
-                        "shell:pm uninstall --user 0 $packageName"
-                    ).use { stream: AdbStream ->
-                        stream.openInputStream().bufferedReader().readText().trim()
-                    }
-                    Log.d(TAG, "    uninstall result for $packageName: $result")
-                }
-
-                // If no packages found, fall back to sqlite3
-                if (packages.isEmpty()) {
-                    try { manager.disconnect() } catch (_: Exception) {}
-                    kotlinx.coroutines.delay(300)
-                    manager.autoConnect(context, 30_000L)
-
-                    val result = manager.openStream(
-                        "shell:sqlite3 /data/system/users/0/accounts.db \"DELETE FROM accounts WHERE name='$name' AND type='$type';\""
-                    ).use { stream: AdbStream ->
-                        stream.openInputStream().bufferedReader().readText().trim()
-                    }
-                    Log.d(TAG, "    sqlite fallback result: $result")
-                }
-
-            } catch (e: Exception) {
-                Log.w(TAG, "  ⚠️ Remove account failed: ${e.message}")
+            val owner = ownerPackageForAccountType(type)
+            when {
+                owner == null ->
+                    Log.w(TAG, "  ⏭ $type: no owner package found — leaving it (remove in Settings)")
+                !isSafeToUninstall(owner) ->
+                    Log.w(TAG, "  ⏭ $type owned by $owner (system/critical) — NOT touching it")
+                else -> toUninstall.add(owner)
             }
         }
 
-        // Poll until accounts are gone
-        Log.d(TAG, "⏳ Waiting for accounts to fully clear...")
-        var attempts = 0
-        val maxAttempts = 10
-        while (attempts < maxAttempts) {
-            attempts++
-            kotlinx.coroutines.delay(1500)
-
+        for (packageName in toUninstall) {
             try {
                 try { manager.disconnect() } catch (_: Exception) {}
                 kotlinx.coroutines.delay(300)
                 manager.autoConnect(context, 30_000L)
 
-                val checkOutput = manager.openStream("shell:dumpsys account").use { stream: AdbStream ->
-                    stream.openInputStream().bufferedReader().readText()
-                }
-
-                val remaining = Regex("""Account \{name=.+?, type=(.+?)\}""")
-                    .findAll(checkOutput).count()
-
-                Log.d(TAG, "  🔍 Account check attempt $attempts: $remaining account(s) remaining")
-
-                if (remaining == 0) {
-                    Log.d(TAG, "✅ All accounts confirmed cleared!")
-                    break
-                }
-
+                // packageName already validated by isSafeToUninstall (strict name regex)
+                val result = manager.openStream("shell:pm uninstall --user 0 $packageName")
+                    .use { stream: AdbStream -> stream.openInputStream().bufferedReader().readText().trim() }
+                Log.d(TAG, "    uninstall result for $packageName: $result")
             } catch (e: Exception) {
-                Log.w(TAG, "  Account check attempt $attempts failed: ${e.message}")
+                Log.w(TAG, "  ⚠️ Uninstall of $packageName failed: ${e.message}")
             }
         }
 
-        Log.d(TAG, "✅ Account cleanup complete")
+        // Poll until accounts are gone (only worth waiting if we removed something)
+        var remaining = accounts
+        val maxAttempts = if (toUninstall.isEmpty()) 1 else 10
+        for (attempt in 1..maxAttempts) {
+            if (toUninstall.isNotEmpty()) kotlinx.coroutines.delay(1500)
+            try {
+                try { manager.disconnect() } catch (_: Exception) {}
+                kotlinx.coroutines.delay(300)
+                manager.autoConnect(context, 30_000L)
+                remaining = readAccounts()
+                Log.d(TAG, "  🔍 Account check attempt $attempt: ${remaining.size} account(s) remaining")
+                if (remaining.isEmpty()) break
+            } catch (e: Exception) {
+                Log.w(TAG, "  Account check attempt $attempt failed: ${e.message}")
+            }
+        }
+
+        val left = remaining.map { (n, t) -> "$n ($t)" }
+        Log.d(TAG, if (left.isEmpty()) "✅ Account cleanup complete" else "⚠️ Accounts remain: $left")
+        return left
     }
 
     /**
@@ -446,17 +440,32 @@ class WirelessAdbService(private val context: Context) {
      * This is critical for suites like Microsoft Office where the account
      * type "com.microsoft.office" may be owned by outlook, teams, word, etc.
      */
-    private fun findAllInstalledPackagesByKeyword(keyword: String): List<String> {
-        return try {
-            context.packageManager
-                .getInstalledPackages(0)
-                .map { it.packageName }
-                .filter { it.contains(keyword, ignoreCase = true) }
-        } catch (e: Exception) {
-            Log.w(TAG, "findAllInstalledPackagesByKeyword($keyword) failed: ${e.message}")
-            emptyList()
-        }
+    /** Exact package that registered the authenticator for [type] (no guessing). */
+    private fun ownerPackageForAccountType(type: String): String? = try {
+        AccountManager.get(context).authenticatorTypes.firstOrNull { it.type == type }?.packageName
+    } catch (e: Exception) {
+        Log.w(TAG, "ownerPackageForAccountType($type) failed: ${e.message}")
+        null
     }
+
+    private val PACKAGE_NAME_REGEX = Regex("^[A-Za-z][A-Za-z0-9_]*(\\.[A-Za-z][A-Za-z0-9_]*)+$")
+
+    /** True only for ordinary user-installed apps that are safe to remove. */
+    private fun isSafeToUninstall(pkg: String): Boolean {
+        if (!PACKAGE_NAME_REGEX.matches(pkg)) return false          // also blocks shell injection
+        if (pkg == context.packageName) return false
+        if (SystemSafetyGuard.isBootCritical(pkg)) return false
+        if (SystemSafetyGuard.isDefaultCriticalApp(context, pkg)) return false
+        return try {
+            val flags = context.packageManager.getApplicationInfo(pkg, 0).flags
+            flags and (ApplicationInfo.FLAG_SYSTEM or ApplicationInfo.FLAG_UPDATED_SYSTEM_APP) == 0
+        } catch (e: Exception) { false }                              // unknown → don't touch
+    }
+
+    /** Accounts that blocked the last activation attempt, e.g. "me@gmail.com (com.google)". */
+    @Volatile var blockingAccounts: List<String> = emptyList()
+        private set
+
     fun getPairingInstructions(): String = """
         🛡️ Wireless ADB Activation:
         

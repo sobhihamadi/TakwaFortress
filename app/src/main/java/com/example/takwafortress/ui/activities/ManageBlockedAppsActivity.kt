@@ -443,6 +443,10 @@ class ManageBlockedAppsActivity : AppCompatActivity() {
             Log.e(TAG, "Cannot block - not Device Owner")
             return false
         }
+        if (com.example.takwafortress.services.security.SystemSafetyGuard.isBootCritical(packageName)) {
+            Log.w(TAG, "Refusing to block boot-critical package: $packageName")
+            return false
+        }
 
         return try {
             val isNuclear = com.example.takwafortress.model.entities.BlockedApp.isNuclearApp(packageName)
